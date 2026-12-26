@@ -72,7 +72,7 @@ static NSString *WCContextForFlat(NSArray<PBNode *> *flat, PBNode *node) {
 + (NSArray<WCExptFile *> *)filesInDirectory:(NSString *)dir diagnostic:(NSString **)diag {
     NSMutableString *log = [NSMutableString string];
     NSString *method = nil;
-    int64_t token = WCGrantAccess(dir, &method);
+    int64_t token = WCGrantAccess(dir, NO, &method);
     [log appendFormat:@"授权 %@\n  → %@\n", dir, method ?: @"(nil)"];
     if (token < 0) {
         if (diag) *diag = log;
@@ -115,7 +115,7 @@ static NSString *WCContextForFlat(NSArray<PBNode *> *flat, PBNode *node) {
     NSString *dir = path.stringByDeletingLastPathComponent;
     NSString *name = path.lastPathComponent;
     NSString *method = nil;
-    int64_t token = WCGrantAccess(dir, &method);
+    int64_t token = WCGrantAccess(dir, NO, &method);
     if (token < 0) {
         if (diag) *diag = method;
         return nil;
@@ -153,7 +153,7 @@ static NSString *WCContextForFlat(NSArray<PBNode *> *flat, PBNode *node) {
     NSString *dir = path.stringByDeletingLastPathComponent;
     NSString *name = path.lastPathComponent;
     NSString *method = nil;
-    int64_t token = WCGrantAccess(dir, &method);
+    int64_t token = WCGrantAccess(dir, YES, &method);
     if (token < 0) {
         if (diag) *diag = method;
         return NO;

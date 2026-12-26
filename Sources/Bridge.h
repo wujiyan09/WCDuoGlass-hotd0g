@@ -1,4 +1,5 @@
 #import "worse_query.h"
+#import "Hotd0gShim.h"
 #import "WCSandbox.h"
 #import "PBWire.h"
 #import "ExptStore.h"

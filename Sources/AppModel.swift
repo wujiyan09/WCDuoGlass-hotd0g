@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import Darwin
 
 /// worse_query 的原始返回码说明。
 private func describeWorseQuery(_ code: Int64) -> String {
@@ -231,18 +232,46 @@ final class AppModel: ObservableObject {
             lines.append("")
             lines.append("── 目标：微信 App 数据容器 ──")
             var escapeOK = false
+            let wechatRootPath = container.map { $0 as String }
             let candidateGroups = groups.isEmpty ? [resolved] : groups
             for target in targets {
                 lines.append("目标：\(target)")
                 for g in candidateGroups {
                     for alt in [false, true] {
+                        let beforeFD = target.withCString {
+                            Darwin.open($0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                        }
+                        let beforeError = beforeFD < 0 ? errno : 0
+                        if beforeFD >= 0 { Darwin.close(beforeFD) }
+                        if let wechatRootPath, target == wechatRootPath, beforeFD >= 0 { escapeOK = true }
                         let handle = worse_query(target, g, alt, false)
-                        lines.append("  [\(g)] \(alt ? "alt" : "std") → \(handle) \(describeWorseQuery(handle))")
                         if handle >= 0 {
+                            let afterFD = target.withCString {
+                                Darwin.open($0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                            }
+                            let afterError = afterFD < 0 ? errno : 0
+                            if afterFD >= 0 { Darwin.close(afterFD) }
                             worse_query_release(handle)
-                            escapeOK = true
+                            let beforeStatus = beforeFD >= 0 ? "已可打开" : "errno=\(beforeError)"
+                            let afterStatus = afterFD >= 0 ? "可打开" : "errno=\(afterError)"
+                            lines.append("  [\(g)] \(alt ? "alt" : "std") → handle=\(handle); 授权前=\(beforeStatus)，授权后=\(afterStatus)")
+                            if let wechatRootPath, target == wechatRootPath, afterFD >= 0 { escapeOK = true }
+                        } else {
+                            lines.append("  [\(g)] \(alt ? "alt" : "std") → \(handle) \(describeWorseQuery(handle))")
                         }
                     }
+                }
+            }
+
+            if !escapeOK, let container {
+                var hotd0gMethod: NSString?
+                let handle = WCGrantHotd0gAccess(container as String, false, &hotd0gMethod)
+                lines.append("")
+                lines.append("── 后备：hotd0g PhotosFileProvider（微信 Data 容器）──")
+                lines.append("  \(handle >= 0 ? "成功" : "失败") · \(hotd0gMethod as String? ?? "无诊断信息")")
+                if handle >= 0 {
+                    WCReleaseAccess(handle)
+                    escapeOK = true
                 }
             }
 
@@ -250,9 +279,9 @@ final class AppModel: ObservableObject {
             lines.append("── 结论 ──")
             lines.append("本 App 自己的容器：\(ownOK ? "✅ 可签发" : "❌ 不可签发")")
             lines.append("系统路径：\(systemOK ? "✅ 可签发" : "❌ 不可签发")")
-            lines.append("微信 App 容器：\(escapeOK ? "✅ 可签发" : "❌ 不可签发")")
+            lines.append("微信 Data 根目录：\(escapeOK ? "✅ 已实际打开" : "❌ 未能实际打开")")
             if escapeOK {
-                lines.append("→ 沙盒逃逸可用，可以继续。")
+                lines.append("→ 当前微信 Data 根目录已实际打开，可以继续。")
             } else if systemOK {
                 lines.append("→ 本 App 能签发令牌，但签不了 App 数据容器。")
                 lines.append("  需要换目标路径策略。")

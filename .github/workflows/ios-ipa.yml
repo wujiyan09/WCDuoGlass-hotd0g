@@ -1,0 +1,75 @@
+name: Build unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and package unsigned IPA
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Select Xcode and install XcodeGen
+        run: |
+          xcodebuild -version
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen version
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build for iOS device without signing
+        run: |
+          xcodebuild \
+            -project WCDuoGlass.xcodeproj \
+            -scheme WCDuoGlass \
+            -sdk iphoneos \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$PWD/build/DerivedData" \
+            ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY= \
+            DEVELOPMENT_TEAM= \
+            build
+
+      - name: Package and inspect IPA
+        run: |
+          set -euo pipefail
+          APP_PATH="$PWD/build/DerivedData/Build/Products/Release-iphoneos/WCDuoGlass.app"
+          IPA_PATH="$PWD/build/WCDuoGlass-unsigned.ipa"
+          test -d "$APP_PATH"
+          test -f "$APP_PATH/Info.plist"
+          test -f "$APP_PATH/WCDuoGlass"
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Info.plist")
+          mkdir -p "$PWD/build/package/Payload"
+          ditto "$APP_PATH" "$PWD/build/package/Payload/WCDuoGlass.app"
+          (cd "$PWD/build/package" && /usr/bin/zip -qry -X "$IPA_PATH" Payload)
+          /usr/bin/unzip -t "$IPA_PATH"
+          echo "Bundle ID: $BUNDLE_ID"
+          echo "IPA: $IPA_PATH"
+          {
+            echo '## Unsigned iOS IPA'
+            echo "- Bundle ID: \`$BUNDLE_ID\`"
+            echo '- Artifact: `WCDuoGlass-unsigned-IPA`'
+            echo '- This IPA is unsigned; import it into KSign to sign before installation.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WCDuoGlass-unsigned-IPA
+          path: build/WCDuoGlass-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14

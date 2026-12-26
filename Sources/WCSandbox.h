@@ -13,9 +13,15 @@ NSArray<NSString *> *WCEntitledAppGroups(void);
 /// 选出一个可用的 App Group（优先本工程自己的）。
 NSString *_Nullable WCResolvedAppGroup(void);
 
-/// 为 path 申请沙盒扩展。成功返回 handle（>=0），失败返回 -1。
+/// 为目录 path 申请沙盒扩展。requireWrite=YES 时需验证目录写入能力；成功返回 handle（>=0），失败返回 -1。
 /// method 输出本次成功/失败的原因说明，用于诊断。
-int64_t WCGrantAccess(NSString *path, NSString *_Nullable *_Nullable method);
+int64_t WCGrantAccess(NSString *path, BOOL requireWrite, NSString *_Nullable *_Nullable method);
+
+/// 直接尝试 Splork/hotd0g 的 PhotosFileProvider 路径；仅接受当前定位到的微信 Data UUID 根目录及其子树。
+/// 成功需确认主 read-write scope 已消费、目标首次打开且 F_GETPATH 物理路径仍在该 UUID 根内。
+/// requireWrite=YES 时在同一已验证目录 FD 上做临时写入/删除探测；失败释放 scope，辅助 scope 立即释放。
+/// 成功主 scope 保留到进程退出，返回内部 sentinel，由 WCReleaseAccess 识别。
+int64_t WCGrantHotd0gAccess(NSString *path, BOOL requireWrite, NSString *_Nullable *_Nullable method);
 
 /// 释放 WCGrantAccess 拿到的 handle。
 void WCReleaseAccess(int64_t handle);

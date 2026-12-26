@@ -78,11 +78,35 @@ if (![WCUIConfig isLiquidGlassRedesignEnabled]) return;
 
 | 项 | 要求 | 说明 |
 |---|---|---|
-| **iOS** | **27.3 beta 1 及以下** | 沙盒漏洞在 27.3 beta 2 已被修补。**27.2 实测可用** |
+| **iOS** | **27.3 beta 1 及以下：原路径验证范围** | 沙盒漏洞在 27.3 beta 2 已被修补。**27.2 实测可用**；新增 hotd0g 后备未在真机验证 |
 | **微信** | **8.0.81** | key 名与判定链都是这个版本逆向出来的，其他版本未验证 |
 | **设备** | 未越狱的直板 iPhone | 依赖侧载，不需要越狱 |
 | **签名** | 必须保留 **App Groups** 能力 | AltStore / SideStore 自动处理；Sideloadly 需勾选保留 entitlements |
 | **账号** | 微信已登录过至少一次 | 否则没有 `mmexpt` 目录 |
+
+### hotd0g 访问后备（实验性）
+
+当 `worse_query` 无法满足本次读/写需求时，WCDuoGlass 会尝试 Splork 携带的 hotd0g
+`PhotosFileProvider` 路径。调用被限制在
+当前由 WCDuoGlass 定位到的微信 Data UUID 根目录及其子树，而不是任意 App 的 Data UUID。
+只有 PhotosFileProvider 返回路径与请求路径精确匹配、新 `read-write` scope 首次使目标可打开，
+才会继续；同时用已打开目录 FD 的 `F_GETPATH` 结果确认物理路径仍位于当前 UUID 根内，拒绝经祖先
+符号链接越界的目标。目录枚举与文件读取只需验证目标可读；改写缓存时，旧路径与 hotd0g 路径都必须通过
+一个随机命名的 1 字节临时文件创建、写入并立即删除的探测。hotd0g 在同一个已验证目录 FD 上完成探测，
+避免再次解析路径；只保留目标主 scope，promise/original 辅助 scope 会立即释放。已缓存的祖先授权可复用，
+但目标目录仍按当前操作模式和物理路径边界验证。诊断页会显示路径和结果；如果临时文件无法清理，会显示遗留文件路径。
+
+该接入尚未在 iOS 设备上验证，临时写入探测也尚未在真机执行。hotd0g 源码头注释声明的上游范围
+是 iOS 15.0–27.3 RC；本工程的 deployment target 是 iOS 17.0，且不能据此推断本接入在该范围内可用。
+Splork 文档指出 iOS 27.3+ 的 VoiceShortcuts 连接需要
+`com.apple.developer.siri` 或 VoiceShortcuts mach-lookup 例外；本工程当前签名配置只有 App Groups，
+不会自动获得这些私有能力，因此普通侧载签名在这些系统版本上可能被拒。hotd0g shim 还会从
+CloudDocs 构造 FileProvider carrier；如果该 carrier 无法取得，诊断会失败并给出原因。
+
+WCDuoGlass 对 hotd0g shim 作了最小生命周期调整：验证失败时释放已消费的 scope；仅把验证通过的
+新 read-write 授权保留到应用进程退出，辅助 scope 立即释放，强制退出应用后进程级授权结束。源码静态检查通过；当前环境
+没有 Xcode/iOS SDK，未完成 iOS 构建或真机验证，不能据此称为运行成功。若系统不支持 `F_GETPATH` 或无法确认物理路径，
+该授权会失败关闭。
 
 ### 构建依赖
 
@@ -107,13 +131,18 @@ xcodebuild -project WCDuoGlass.xcodeproj -scheme WCDuoGlass \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
 ```
 
+仓库中的 GitHub Actions 工作流 `.github/workflows/ios-ipa.yml` 会在推送到 `main` 或手动运行时，
+使用 macOS runner 和 XcodeGen 构建 Release，并发布 `WCDuoGlass-unsigned-IPA` 工件。
+这是未签名 IPA；安装前需在 KSign 中签名。工件保留 14 天。
+
 ---
 
 ## 使用步骤
 
 1. **完全退出微信**（上滑清掉后台）。
    微信运行时会把内存里的实验表写回磁盘，覆盖你的修改 —— 这一步不能省。
-2. 「诊断」页 →「检测沙盒能力」，确认返回 handle ≥ 0。
+2. 「诊断」页 →「检测沙盒能力」，确认微信 Data 根目录显示「已实际打开」。单有 `handle ≥ 0`
+   只说明令牌请求返回成功，不作为目录访问成功的证明。
 3. 「诊断」页 →「定位实验目录」，应该能看到 `mmexpt` 目录。
 4. 「开关」页 → 打开开关。**开 = 写入并设为 1，关 = 还原到修改前的状态**。
 5. **冷启动微信**。
@@ -225,6 +254,7 @@ xcodebuild -project WCDuoGlass.xcodeproj -scheme WCDuoGlass \
 | 项目 | 用途 | 许可 | 说明 |
 |---|---|---|---|
 | [forcequitOS/worse_query](https://github.com/forcequitOS/worse_query) | 沙盒扩展获取 | **GPL-3.0** | `Sources/worse_query.{h,m}` **原样引用，未做修改**。作者 Taj C (forcequit) |
+| [huami1314/splork](https://github.com/huami1314/splork) / [lostfnm/hotd0g](https://github.com/lostfnm/hotd0g) | 实验性 PhotosFileProvider 容器授权后备 | **GPL-3.0** | `Sources/Hotd0gShim.{h,m}` 保留 hotd0g 原始版权与许可声明；WCDuoGlass 的接入与目标限制为本项目修改 |
 | [kolbicz/WQFiles](https://github.com/kolbicz/WQFiles) | 参考实现 | — | 文件浏览器，证明了 `worse_query` 可用于遍历 App 容器。**未引用其代码** |
 | [ForceDuoApp](https://github.com/)（社区实现） | 思路参考 | — | 改 LaunchServices csstore 的 SDK 三元组。**该方案对微信 8.0.81 无效**（微信已是 iOS 27.1 SDK，且该字段不控制微信内部 UI），仅作为「数据层方案」思路的起点。**未引用其代码** |
 
@@ -245,7 +275,8 @@ WCDuoGlass/
 ├── WCDuoGlass.entitlements      App Group 能力
 ├── Sources/
 │   ├── worse_query.{h,m}        沙盒扩展（GPL-3.0，原样引用）
-│   ├── WCSandbox.{h,m}          容器探测 / inode 反查 / 递归遍历定位 mmexpt
+│   ├── Hotd0gShim.{h,m}         hotd0g PhotosFileProvider grant（GPL-3.0，Splork 版本）
+│   ├── WCSandbox.{h,m}          容器探测 / 双授权路径 / inode 反查 / 递归遍历定位 mmexpt
 │   ├── PBWire.{h,m}             protobuf 线格式解析与重编码
 │   ├── ExptStore.{h,m}          扫描、改写、备份、还原、校验
 │   ├── ExptInsert.{h,m}         插入 / 幂等写入 / 还原 / hexdump 诊断 / 写入验证
@@ -260,8 +291,9 @@ WCDuoGlass/
 
 ## 许可
 
-本工程整体按 **GPL-3.0** 授权（因引用了 GPL-3.0 的 `worse_query`）。
+本工程整体按 **GPL-3.0** 授权（引用了 GPL-3.0 的 `worse_query` 和 hotd0g 派生实现）。
 见 [LICENSE](LICENSE)。
 
-`Sources/worse_query.{h,m}` 版权归 Taj C (forcequit) 所有，原样引用未做修改，
-保留其原始版权声明。其余代码为本工程新写。
+`Sources/worse_query.{h,m}` 版权归 Taj C (forcequit) 所有，原样引用未做修改。
+`Sources/Hotd0gShim.{h,m}` 保留 Simon Münch (lostfnm) 的 hotd0g GPL-3.0 版权声明；该文件来自
+Splork 的二次开发版本。两组第三方文件均保留各自声明，其余代码为本工程新写或修改。

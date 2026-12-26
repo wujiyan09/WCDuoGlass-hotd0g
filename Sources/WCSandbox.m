@@ -3,6 +3,7 @@
 //
 
 #import "WCSandbox.h"
+#import "Hotd0gShim.h"
 #import "worse_query.h"
 
 #include <dlfcn.h>
@@ -10,11 +11,13 @@
 #include <sys/stat.h>
 #include <sys/mount.h>
 #include <sys/fsgetpath.h>
+#include <sys/param.h>
 #include <dirent.h>
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
+#include <stdint.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 
@@ -83,6 +86,197 @@ NSString *WCResolvedAppGroup(void) {
 
 #pragma mark - Grant
 
+static const int64_t kWCHotd0gProcessGrant = INT64_MAX;
+
+static NSMutableSet<NSString *> *WCHotd0gGrantedPaths(void) {
+    static NSMutableSet<NSString *> *paths;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ paths = [NSMutableSet set]; });
+    return paths;
+}
+
+static NSLock *WCHotd0gOperationLock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSLock new]; });
+    return lock;
+}
+
+static BOOL WCHotd0gFDPathIsWithinRoot(int fd, NSString *root, NSString **diagnostic) {
+    if (fd < 0 || root.length == 0) return NO;
+    char pathBuffer[PATH_MAX] = {0};
+    if (fcntl(fd, F_GETPATH, pathBuffer) != 0) {
+        int error = errno;
+        if (diagnostic) *diagnostic = [NSString stringWithFormat:@"无法解析已打开目录的物理路径（errno=%d）", error];
+        return NO;
+    }
+    NSString *openedPath = [[NSString stringWithUTF8String:pathBuffer] stringByStandardizingPath];
+    NSString *normalizedRoot = [root stringByStandardizingPath];
+    if ([openedPath hasPrefix:@"/var/"]) openedPath = [@"/private" stringByAppendingString:openedPath];
+    if ([normalizedRoot hasPrefix:@"/var/"]) normalizedRoot = [@"/private" stringByAppendingString:normalizedRoot];
+    BOOL withinRoot = openedPath.length && normalizedRoot.length &&
+        ([openedPath isEqualToString:normalizedRoot] ||
+         [openedPath hasPrefix:[normalizedRoot stringByAppendingString:@"/"]]);
+    if (diagnostic) *diagnostic = withinRoot
+        ? [NSString stringWithFormat:@"已打开目录物理路径位于微信 UUID 根内：%@", openedPath]
+        : [NSString stringWithFormat:@"已打开目录物理路径越出微信 UUID 根：%@", openedPath ?: @"(unknown)"];
+    return withinRoot;
+}
+
+static BOOL WCHotd0gPathIsReadableDirectory(NSString *path, NSString *root, NSString **diagnostic) {
+    int fd = open(path.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        if (diagnostic) *diagnostic = [NSString stringWithFormat:@"目标目录无法打开（errno=%d）", errno];
+        return NO;
+    }
+    BOOL withinRoot = WCHotd0gFDPathIsWithinRoot(fd, root, diagnostic);
+    close(fd);
+    return withinRoot;
+}
+
+static BOOL WCHotd0gPathCanWriteDirectory(NSString *path, NSString *root, NSString **diagnostic) {
+    int dirFD = open(path.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dirFD < 0) {
+        if (diagnostic) *diagnostic = [NSString stringWithFormat:@"目标目录无法打开（errno=%d）", errno];
+        return NO;
+    }
+    if (root.length && !WCHotd0gFDPathIsWithinRoot(dirFD, root, diagnostic)) {
+        close(dirFD);
+        return NO;
+    }
+
+    NSString *probeName = [NSString stringWithFormat:@".wcduoglass-hotd0g-probe-%@", NSUUID.UUID.UUIDString];
+    int probeFD = openat(dirFD, probeName.fileSystemRepresentation,
+                         O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (probeFD < 0) {
+        int error = errno;
+        close(dirFD);
+        if (diagnostic) *diagnostic = [NSString stringWithFormat:@"不能在目标目录创建临时写入探测文件（errno=%d）", error];
+        return NO;
+    }
+
+    const uint8_t marker = 0x57;
+    ssize_t written;
+    do { written = write(probeFD, &marker, sizeof(marker)); } while (written < 0 && errno == EINTR);
+    int writeError = written < 0 ? errno : 0;
+    int unlinkResult;
+    do { unlinkResult = unlinkat(dirFD, probeName.fileSystemRepresentation, 0); }
+    while (unlinkResult != 0 && errno == EINTR);
+    int unlinkError = unlinkResult != 0 ? errno : 0;
+    int closeResult = close(probeFD);
+    int closeError = closeResult != 0 ? errno : 0;
+    close(dirFD);
+
+    if (unlinkResult != 0) {
+        if (diagnostic) *diagnostic = [NSString stringWithFormat:@"临时探测文件未能清理：%@（errno=%d）",
+                                       [path stringByAppendingPathComponent:probeName], unlinkError];
+        return NO;
+    }
+    if (written != sizeof(marker)) {
+        if (diagnostic) *diagnostic = [NSString stringWithFormat:@"临时文件写入失败（errno=%d）", writeError];
+        return NO;
+    }
+    if (closeResult != 0) {
+        if (diagnostic) *diagnostic = [NSString stringWithFormat:@"临时文件已删除，但关闭描述符失败（errno=%d）", closeError];
+        return NO;
+    }
+    if (diagnostic) *diagnostic = root.length
+        ? @"目标物理路径位于微信 UUID 根内，且成功创建、写入并删除 1 字节临时探测文件"
+        : @"成功创建、写入并删除 1 字节临时探测文件";
+    return YES;
+}
+
+int64_t WCGrantHotd0gAccess(NSString *path, BOOL requireWrite, NSString **method) {
+    NSString *canonical = [path stringByStandardizingPath];
+    if ([canonical hasPrefix:@"/var/"]) canonical = [@"/private" stringByAppendingString:canonical];
+    NSString *wechatContainer = WCWeChatDataContainer(NULL);
+    if ([wechatContainer hasPrefix:@"/var/"]) wechatContainer = [@"/private" stringByAppendingString:wechatContainer];
+    wechatContainer = [wechatContainer stringByStandardizingPath];
+
+    NSString *prefix = @"/private/var/mobile/Containers/Data/Application/";
+    NSString *supportedParent = [prefix substringToIndex:prefix.length - 1];
+    NSString *wechatUUID = wechatContainer.lastPathComponent;
+    BOOL validWeChatRoot = [wechatContainer.stringByDeletingLastPathComponent isEqualToString:supportedParent] &&
+        [[NSUUID alloc] initWithUUIDString:wechatUUID ?: @""] != nil;
+    if (!validWeChatRoot) {
+        if (method) *method = @"hotd0g 拒绝：无法确认受支持路径下的当前微信 Data UUID 根目录";
+        return -1;
+    }
+    NSString *wechatSubtree = [wechatContainer stringByAppendingString:@"/"];
+    if (![canonical isEqualToString:wechatContainer] && ![canonical hasPrefix:wechatSubtree]) {
+        if (method) *method = @"hotd0g 拒绝：目标不在当前微信 Data UUID 容器内";
+        return -1;
+    }
+
+    NSMutableSet<NSString *> *grantedPaths = WCHotd0gGrantedPaths();
+    NSLock *operationLock = WCHotd0gOperationLock();
+    [operationLock lock];
+    NSString *coveringGrant = nil;
+    for (NSString *grantedPath in grantedPaths) {
+        BOOL coversTarget = [canonical isEqualToString:grantedPath] ||
+            [canonical hasPrefix:[grantedPath stringByAppendingString:@"/"]];
+        if (coversTarget && grantedPath.length > coveringGrant.length) coveringGrant = grantedPath;
+    }
+    if (coveringGrant) {
+        NSString *probeDiagnostic = nil;
+        BOOL pathVerified = requireWrite
+            ? WCHotd0gPathCanWriteDirectory(canonical, wechatContainer, &probeDiagnostic)
+            : WCHotd0gPathIsReadableDirectory(canonical, wechatContainer, &probeDiagnostic);
+        if (pathVerified) {
+            if (method) *method = [NSString stringWithFormat:@"hotd0g PhotosFileProvider（本进程已有祖先授权 %@；%@）",
+                                   coveringGrant, probeDiagnostic];
+            [operationLock unlock];
+            return kWCHotd0gProcessGrant;
+        }
+        if (method) *method = [NSString stringWithFormat:@"hotd0g 已缓存授权未覆盖目标访问：%@", probeDiagnostic ?: @"未知错误"];
+        [operationLock unlock];
+        return -1;
+    }
+
+    NSMutableArray<NSString *> *trace = [NSMutableArray array];
+    hd_set_logger(^(NSString *line) {
+        @synchronized (trace) {
+            if (trace.count < 100) [trace addObject:line];
+        }
+    });
+    NSDictionary *grant = hd_photos_grant(canonical, wechatContainer, requireWrite);
+    hd_set_logger(nil);
+    NSArray<NSString *> *traceSnapshot;
+    @synchronized (trace) { traceSnapshot = [trace copy]; }
+
+    BOOL resolvedExactly = [grant[@"ok"] boolValue] && [grant[@"urlMatches"] boolValue];
+    BOOL readWriteToken = [grant[@"tokenClass"] isEqualToString:@"read-write"];
+    BOOL newlyOpened = [grant[@"newOpenAccess"] boolValue];
+    BOOL physicalPathContained = [grant[@"physicalPathWithinRoot"] boolValue];
+    BOOL primaryScopeConsumed = [grant[@"primaryScopeConsumed"] boolValue];
+    NSString *probeDiagnostic = requireWrite ? (grant[@"writeProbe"] ?: @"未执行") : @"只读目录验证";
+    BOOL accessProbePassed = resolvedExactly && readWriteToken && primaryScopeConsumed && newlyOpened && physicalPathContained &&
+        (requireWrite ? [grant[@"writeProbePassed"] boolValue] : [grant[@"afterIsDirectory"] boolValue]);
+    if (!accessProbePassed) {
+        NSMutableArray<NSString *> *diagnostic = [NSMutableArray arrayWithObject:
+            [NSString stringWithFormat:@"hotd0g 未确认新授权：ok=%@ primaryScopeConsumed=%@ urlMatches=%@ newOpenAccess=%@ physicalPathWithinRoot=%@ tokenClass=%@ error=%@ writeProbe=%@",
+             grant[@"ok"] ?: @NO, grant[@"primaryScopeConsumed"] ?: @NO,
+             grant[@"urlMatches"] ?: @NO,
+             grant[@"newOpenAccess"] ?: @NO, grant[@"physicalPathWithinRoot"] ?: @NO,
+             grant[@"tokenClass"] ?: @"-",
+             grant[@"error"] ?: @"-", probeDiagnostic ?: @"不适用"]];
+        NSUInteger start = traceSnapshot.count > 8 ? traceSnapshot.count - 8 : 0;
+        if (start < traceSnapshot.count) [diagnostic addObjectsFromArray:[traceSnapshot subarrayWithRange:NSMakeRange(start, traceSnapshot.count - start)]];
+        if (method) *method = [diagnostic componentsJoinedByString:@"\n"];
+        [operationLock unlock];
+        return -1;
+    }
+
+    [grantedPaths addObject:canonical];
+    if (method) {
+        *method = [NSString stringWithFormat:
+            @"hotd0g PhotosFileProvider（当前微信 UUID 内精确匹配；read-write scope 首次打开目标；%@；授权保留至进程退出）",
+            probeDiagnostic ?: @"容器根目录只读打开成功"];
+    }
+    [operationLock unlock];
+    return kWCHotd0gProcessGrant;
+}
+
 static NSString *WCDescribe(int64_t code) {
     switch (code) {
         case -1: return @"consume failed";
@@ -97,12 +291,7 @@ static NSString *WCDescribe(int64_t code) {
     }
 }
 
-int64_t WCGrantAccess(NSString *path, NSString **method) {
-    NSString *group = WCResolvedAppGroup();
-    if (!group) {
-        if (method) *method = @"no-app-group";
-        return -1;
-    }
+int64_t WCGrantAccess(NSString *path, BOOL requireWrite, NSString **method) {
     struct stat st;
     if (lstat(path.fileSystemRepresentation, &st) != 0 && errno == ENOENT) {
         if (method) *method = WCDescribe(-255);
@@ -110,33 +299,55 @@ int64_t WCGrantAccess(NSString *path, NSString **method) {
     }
 
     NSMutableArray<NSString *> *attempts = [NSMutableArray array];
-    for (int pass = 0; pass < 2; ++pass) {
-        BOOL alt = (pass == 1);
-        int64_t handle = worse_query(path, group, alt, false);
-        if (handle >= 0) {
-            // 只有沙盒拒绝（EPERM）才说明 token 没生效；EACCES 是普通文件权限。
-            int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-            if (fd >= 0) {
-                close(fd);
-                if (method) *method = alt ? @"alt flags" : @"std flags";
-                return handle;
-            }
-            if (errno == EPERM) {
+    NSString *group = WCResolvedAppGroup();
+    if (!group) {
+        [attempts addObject:@"worse_query: no-app-group"];
+    } else {
+        for (int pass = 0; pass < 2; ++pass) {
+            BOOL alt = (pass == 1);
+            int64_t handle = worse_query(path, group, alt, false);
+            NSString *validationFailure = nil;
+            if (handle >= 0) {
+                int fd = open(path.fileSystemRepresentation,
+                              O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+                if (fd >= 0) {
+                    close(fd);
+                    NSString *writeDiagnostic = nil;
+                    if (!requireWrite || WCHotd0gPathCanWriteDirectory(path, nil, &writeDiagnostic)) {
+                        if (method) *method = requireWrite
+                            ? [NSString stringWithFormat:@"%@; %@", alt ? @"alt flags" : @"std flags", writeDiagnostic ?: @"写入探测通过"]
+                            : (alt ? @"alt flags" : @"std flags");
+                        return handle;
+                    }
+                    validationFailure = [NSString stringWithFormat:@"write probe failed: %@", writeDiagnostic ?: @"unknown"];
+                } else {
+                    validationFailure = [NSString stringWithFormat:@"directory open failed errno=%d", errno];
+                }
                 worse_query_release(handle);
                 handle = -8;
-            } else {
-                if (method) *method = alt ? @"alt flags" : @"std flags";
-                return handle;
             }
+            [attempts addObject:[NSString stringWithFormat:@"%@ flags: %@%@", alt ? @"alt" : @"std",
+                                 WCDescribe(handle), validationFailure ? [@" (" stringByAppendingFormat:@"%@)", validationFailure] : @""]];
+            if (handle == -2) break; // 系统不支持，换 flag 也没用
         }
-        [attempts addObject:[NSString stringWithFormat:@"%@: %@", alt ? @"alt" : @"std", WCDescribe(handle)]];
-        if (handle == -2) break; // 系统不支持，换 flag 也没用
     }
+
+    NSString *hotd0gMethod = nil;
+    int64_t hotd0g = WCGrantHotd0gAccess(path, requireWrite, &hotd0gMethod);
+    if (hotd0g >= 0) {
+        if (method) {
+            [attempts addObject:[NSString stringWithFormat:@"hotd0g: %@", hotd0gMethod ?: @"PhotosFileProvider"]];
+            *method = [attempts componentsJoinedByString:@"; "];
+        }
+        return hotd0g;
+    }
+    [attempts addObject:[NSString stringWithFormat:@"hotd0g: %@", hotd0gMethod ?: @"failed"]];
     if (method) *method = [attempts componentsJoinedByString:@"; "];
     return -1;
 }
 
 void WCReleaseAccess(int64_t handle) {
+    if (handle == kWCHotd0gProcessGrant) return;
     worse_query_release(handle);
 }
 
@@ -621,7 +832,7 @@ NSArray<NSString *> *WCExptDirectories(NSString **diagnostic) {
     // 对容器根申请扩展：实测 std flags 可以签发，扩展覆盖整棵子树，
     // 所以不需要再猜 mmexpt 到底在 WechatPrivate 还是 Caches、几层嵌套。
     NSString *method = nil;
-    int64_t token = WCGrantAccess(container, &method);
+    int64_t token = WCGrantAccess(container, NO, &method);
     [log appendFormat:@"授权容器根 %@\n  → %@\n", container, method ?: @"(nil)"];
     if (token < 0) {
         if (diagnostic) *diagnostic = log;
