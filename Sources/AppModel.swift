@@ -175,9 +175,9 @@ final class AppModel: ObservableObject {
                 lines.append("未找到微信容器，请确认微信已安装。")
             }
 
-            // 对照组：本 App 自己的容器，本来就该有权限。
-            // 如果连这些都拿不到令牌，说明令牌签发机制整体失效（漏洞已修补）；
-            // 如果对照组成功、只有逃逸目标失败，说明只是「符号链接逃逸」这一环被堵。
+            // 对照组只用于判读本轮 worse_query 的 container_query 路径；后续仍会尝试 hotd0g。
+            // 自身容器也拿不到令牌，说明 worse_query 本轮授权链未能工作，可能与系统构建、签名或 App Group 能力有关；
+            // 对照组成功但目标失败，只说明本轮目标路由未建立，不能单凭此结果断定具体修补点。
             var ownTargets: [String] = []
             if let groupURL = FileManager.default
                 .containerURL(forSecurityApplicationGroupIdentifier: resolved) {

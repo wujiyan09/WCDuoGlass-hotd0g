@@ -4,9 +4,9 @@
 **不注入 dylib、不重签微信、不越狱** —— 只改微信自己留在本地的实验缓存文件。
 
 > [!CAUTION]
-> **本项目只在一台设备上验证过：作者的 iPhone（iOS 27.2 + 微信 8.0.81）。**
-> 没有在其他机型、iPad、其他 iOS 版本、其他微信版本上做过任何测试。
-> 它依赖一个 iOS 沙盒漏洞，且会改写微信的私有数据文件。
+> **当前设备测试记录：项目维护者报告，带 hotd0g 后备路径的最新构建在 iPhone 13 Pro / iOS 27.3.1 上可用。**
+> 这是一台设备的测试记录，不代表其他机型、iOS 构建、签名方式或微信版本都可用；实验缓存格式按微信 8.0.81 逆向分析。
+> 本工具使用两条公开披露的 iOS 沙盒逃逸 PoC（`worse_query` 与 `hotd0g`），并会读写微信私有数据文件。
 > **使用本项目造成的任何后果（设备异常、微信数据损坏、账号风险、失去保修等）由使用者自行承担，作者不承担任何责任。**
 > 详见文末「风险与免责声明」。
 
@@ -78,35 +78,34 @@ if (![WCUIConfig isLiquidGlassRedesignEnabled]) return;
 
 | 项 | 要求 | 说明 |
 |---|---|---|
-| **iOS** | **27.3 beta 1 及以下：原路径验证范围** | 沙盒漏洞在 27.3 beta 2 已被修补。**27.2 实测可用**；新增 hotd0g 后备未在真机验证 |
+| **iOS** | 按授权路径分别判断 | 版本号只是上游/社区 PoC 的范围记录，不保证本工程、签名或设备组合必然可用；运行诊断并确认目标确实打开 |
 | **微信** | **8.0.81** | key 名与判定链都是这个版本逆向出来的，其他版本未验证 |
 | **设备** | 未越狱的直板 iPhone | 依赖侧载，不需要越狱 |
-| **签名** | 必须保留 **App Groups** 能力 | AltStore / SideStore 自动处理；Sideloadly 需勾选保留 entitlements |
+| **签名** | 保留 **App Groups** 能力 | `worse_query` 需要 App Group；侧载签名、系统服务和 FileProvider carrier 仍可能影响实际结果 |
 | **账号** | 微信已登录过至少一次 | 否则没有 `mmexpt` 目录 |
 
-### hotd0g 访问后备（实验性）
+### 沙盒授权路径与适用范围
 
-当 `worse_query` 无法满足本次读/写需求时，WCDuoGlass 会尝试 Splork 携带的 hotd0g
-`PhotosFileProvider` 路径。调用被限制在
-当前由 WCDuoGlass 定位到的微信 Data UUID 根目录及其子树，而不是任意 App 的 Data UUID。
-只有 PhotosFileProvider 返回路径与请求路径精确匹配、新 `read-write` scope 首次使目标可打开，
-才会继续；同时用已打开目录 FD 的 `F_GETPATH` 结果确认物理路径仍位于当前 UUID 根内，拒绝经祖先
-符号链接越界的目标。目录枚举与文件读取只需验证目标可读；改写缓存时，旧路径与 hotd0g 路径都必须通过
+WCDuoGlass 先试 `worse_query`；若不能取得并验证本次访问所需的权限，才回退到 `hotd0g`。两者都是绕过 iOS App 沙盒隔离的公开 PoC 路径，不是 Apple 提供的文件访问 API。
+
+1. **`worse_query`：`container_query` / App Group 路径。** 它临时把自身 App Group 的 `Library/Caches` 换成指向目标的符号链接，再通过私有 `containermanagerd` `container_query` 请求 sandbox extension token；此路需要签名中有 App Group entitlement。上游 PoC README 当前列出 iOS 26.0–26.7.2 与 iOS 27.2；WQ Files 的当前路由表列出 iOS 26.0–26.7.3 与 iOS 27.0–27.3 beta 1，并记载 Apple 在 iOS 27.3 beta 2（24C5049d）修补此路。不同项目的版本矩阵略有差异，实际系统构建与签名会影响结果；本工程收到 `-6 no token` 时会继续尝试后备路径。[`worse_query` 上游](https://github.com/forcequitOS/worse_query) · [WQ Files 路由与版本说明](https://github.com/kolbicz/WQFiles)
+
+2. **`hotd0g`：VoiceShortcuts + `PhotosFileProvider` 路径穿越。** 上游分析称 `siriactionsd` 的 VoiceShortcuts `resolveBookmarkData:` 未执行同一接口其他方法所用的文件书签权限检查，再与 `PhotosFileProvider` 的路径穿越组合，获得指向移动数据容器的 sandbox extension。上游 hotd0g README 声明的 PoC 范围为 iOS 15.0–27.3 RC；WQ Files 记录在 worse_query 被修补后的 iOS 27.3 beta 2+ 使用 hotd0g，并列出 27.3/27.3.1 用户报告。项目维护者报告本工程最新构建在一台 iPhone 13 Pro / iOS 27.3.1 上可用；这不是对其他设备或版本的兼容承诺。[hotd0g 上游说明](https://github.com/lostfnm/hotd0g) · [WQ Files 路由与版本说明](https://github.com/kolbicz/WQFiles)
+
+本工程的 `Hotd0gShim` 连接 `com.apple.siri.VoiceShortcuts.xpc`，跳过受权限门控的 `getVoiceShortcutsWithCompletion:`，并从 CloudDocs bookmark 构造 FileProvider carrier；VoiceShortcuts 服务和 carrier 必须能在设备上正常取得。工程的 deployment target `iOS 17.0` 是构建最低版本，不代表任一漏洞路径都在 iOS 17+ 可用。
+
+### hotd0g 目标范围与校验
+
+WCDuoGlass 只尝试当前定位到的微信 Data UUID 根目录及其子树，不接受任意 App 的 Data UUID。
+仅当 `PhotosFileProvider` 返回路径与请求路径精确匹配、新 `read-write` scope 首次使目标可打开，且已打开目录 FD 的 `F_GETPATH` 确认物理路径仍位于当前 UUID 根内时，才继续；路径若经祖先符号链接越界则拒绝。目录枚举与文件读取只需验证目标可读；改写缓存时，旧路径与 hotd0g 路径都必须通过
 一个随机命名的 1 字节临时文件创建、写入并立即删除的探测。hotd0g 在同一个已验证目录 FD 上完成探测，
 避免再次解析路径；只保留目标主 scope，promise/original 辅助 scope 会立即释放。已缓存的祖先授权可复用，
 但目标目录仍按当前操作模式和物理路径边界验证。诊断页会显示路径和结果；如果临时文件无法清理，会显示遗留文件路径。
 
-该接入尚未在 iOS 设备上验证，临时写入探测也尚未在真机执行。hotd0g 源码头注释声明的上游范围
-是 iOS 15.0–27.3 RC；本工程的 deployment target 是 iOS 17.0，且不能据此推断本接入在该范围内可用。
-Splork 文档指出 iOS 27.3+ 的 VoiceShortcuts 连接需要
-`com.apple.developer.siri` 或 VoiceShortcuts mach-lookup 例外；本工程当前签名配置只有 App Groups，
-不会自动获得这些私有能力，因此普通侧载签名在这些系统版本上可能被拒。hotd0g shim 还会从
-CloudDocs 构造 FileProvider carrier；如果该 carrier 无法取得，诊断会失败并给出原因。
-
 WCDuoGlass 对 hotd0g shim 作了最小生命周期调整：验证失败时释放已消费的 scope；仅把验证通过的
-新 read-write 授权保留到应用进程退出，辅助 scope 立即释放，强制退出应用后进程级授权结束。源码静态检查通过；当前环境
-没有 Xcode/iOS SDK，未完成 iOS 构建或真机验证，不能据此称为运行成功。若系统不支持 `F_GETPATH` 或无法确认物理路径，
-该授权会失败关闭。
+新 read-write 授权保留到应用进程退出，辅助 scope 立即释放，强制退出应用后进程级授权结束。当前设备测试报告只覆盖一台 iPhone 13 Pro / iOS 27.3.1；若系统不支持 `F_GETPATH`、VoiceShortcuts 或无法取得 CloudDocs carrier，该授权会失败关闭。
+
+Apple 的 [iOS 27.3.1 安全内容说明](https://support.apple.com/en-us/150281)没有点名 hotd0g；公开公告未提及本身不能证明漏洞仍未修补。请以设备上的诊断结果为准，不要把上游 PoC 声明当成兼容保证。
 
 ### 构建依赖
 
@@ -222,21 +221,18 @@ xcodebuild -project WCDuoGlass.xcodeproj -scheme WCDuoGlass \
 
 **请在完全理解以下内容后再决定是否使用。**
 
-1. **依赖 iOS 沙盒漏洞。** `worse_query` 利用的是 iOS 26 / 27 上 `container_query` 相关的
-   沙盒逃逸问题，用于为微信数据容器申请 sandbox extension token。
-   这是**绕过系统安全机制**的行为，Apple 已在 iOS 27.3 beta 2 修补。
+1. **依赖两条 iOS 沙盒逃逸路径。** `worse_query` 借助 App Group 与 `container_query` 申请目标路径的 sandbox extension；上游项目报告该路径在 iOS 27.3 beta 2 修补。`hotd0g` 将 VoiceShortcuts bookmark 权限检查遗漏与 `PhotosFileProvider` 路径穿越组合；上游声明范围为 iOS 15.0–27.3 RC，后续版本的状态应按具体构建和实测判断。两条路径都会绕过系统原有 App 沙盒隔离。[`worse_query`](https://github.com/forcequitOS/worse_query) · [hotd0g](https://github.com/lostfnm/hotd0g) · [WQ Files 版本记录](https://github.com/kolbicz/WQFiles)
    使用它可能违反设备使用条款，**可能导致设备被 Apple 限制、失去保修或出现其他不可预期后果**。
 2. **会改写微信的私有数据文件。** 虽然本工具做了结构校验、自动备份和回读校验，
    但**任何写入第三方 App 私有数据的操作都有风险**。微信可能因此异常、丢失数据，
    也可能触发账号风控。**操作前请务必确认微信数据已备份。**
-3. **只在作者的单一设备上测试过。** 机型、iOS 版本、微信版本、账号灰度状态
-   任何一项不同都可能导致结果不同或完全无效。**作者没有、也无法在其他设备上验证。**
+3. **设备测试范围有限。** 目前记录的是项目维护者在一台 iPhone 13 Pro / iOS 27.3.1 上使用最新构建成功；机型、iOS 构建、微信版本、账号灰度状态或签名不同，都可能导致结果不同或完全无效。
 4. **没有代码签名保证。** 本工程默认用 ad-hoc 签名打包，需要你自己用侧载工具重签。
    侧载工具会用自己的证书重签，App Group 会被自动改名 —— 工具内部已做适配，
    但**自签名的 App 不受 Apple 的安全审查**。
 5. **可能随时失效。** 微信服务端同步、版本更新、iOS 更新都可能让改动失效。
    失效后需要重新操作。
-6. **开源许可传染。** `worse_query` 是 GPL-3.0，本工程原样引用，
+6. **开源许可传染。** `worse_query` 与 hotd0g shim 均为 GPL-3.0，本工程保留其许可和署名，
    因此**本工程整体按 GPL-3.0 授权**。如果你要闭源分发或二次开发，请注意 GPL 的约束。
 
 > **作者不对本软件的适用性、可靠性、正确性作任何明示或暗示的保证。

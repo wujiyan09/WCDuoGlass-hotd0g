@@ -120,7 +120,7 @@ private struct DiagnosticView: View {
                     }
 
                     SectionCard(title: "沙盒能力", systemImage: "lock.open") {
-                        Text("本工具依赖 worse_query 沙盒扩展，只在 iOS 27.3 beta 1 及以下可用。")
+                        Text("本工具先尝试 worse_query；无法取得并验证本次微信目录访问权限时，再尝试 hotd0g。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                         Button {
@@ -139,6 +139,8 @@ private struct DiagnosticView: View {
                                 .foregroundStyle(.green)
                         }
                     }
+
+                    SandboxRoutesCard()
 
                     SectionCard(title: "微信实验目录", systemImage: "folder") {
                         Text("目标路径：<微信 Data 容器>/Library/WechatPrivate/<MD5(用户名)>/mmexpt/")
@@ -179,6 +181,42 @@ private struct DiagnosticView: View {
                 .padding(16)
             }
             .navigationTitle("诊断")
+        }
+    }
+}
+
+private struct SandboxRoutesCard: View {
+    var body: some View {
+        SectionCard(title: "沙盒漏洞与版本", systemImage: "lock.open") {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("两条路径都尝试取得 sandbox extension，以绕过 iOS App 沙盒隔离；它们不是 Apple 提供的文件访问 API。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
+                Text("1. worse_query — container_query / App Group")
+                    .font(.subheadline)
+                    .bold()
+                Text("临时把 App Group 的 Library/Caches 指向目标，再通过 containermanagerd 的私有 container_query 请求 token；需要 App Groups。上游列出 iOS 26.0–26.7.2、27.2；WQFiles 列出 26.0–26.7.3、27.0–27.3 beta 1，并称 iOS 27.3 beta 2 已修补。")
+                    .font(.footnote)
+                Link("worse_query 上游 PoC", destination: URL(string: "https://github.com/forcequitOS/worse_query")!)
+                    .font(.footnote)
+
+                Divider()
+
+                Text("2. hotd0g — VoiceShortcuts + PhotosFileProvider")
+                    .font(.subheadline)
+                    .bold()
+                Text("利用 siriactionsd 的 resolveBookmarkData 权限检查遗漏，并链 PhotosFileProvider 路径穿越。上游声明 iOS 15.0–27.3 RC；WQFiles 记载在 27.3 beta 2+ 使用并列出 27.3/27.3.1 用户报告。维护者报告本构建在一台 iPhone 13 Pro / iOS 27.3.1 上可用；版本记录不是兼容保证。")
+                    .font(.footnote)
+                Link("hotd0g 上游 PoC", destination: URL(string: "https://github.com/lostfnm/hotd0g")!)
+                    .font(.footnote)
+                Link("WQFiles 路由与版本记录", destination: URL(string: "https://github.com/kolbicz/WQFiles")!)
+                    .font(.footnote)
+
+                Text("本项目从 CloudDocs bookmark 构造 FileProvider carrier，并把 hotd0g 授权限制在当前微信 Data UUID 子树内校验。iOS 17.0 是构建最低版本，不代表漏洞路径在所有 iOS 17+ 可用。该能力可访问微信私有数据，操作前请备份。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 }
