@@ -265,7 +265,7 @@ final class AppModel: ObservableObject {
 
             if !escapeOK, let container {
                 var hotd0gMethod: NSString?
-                let handle = WCGrantHotd0gAccess(container as String, false, &hotd0gMethod)
+                let handle = WCGrantHotd0gAccess(container as String, container as String, false, &hotd0gMethod)
                 lines.append("")
                 lines.append("── 后备：hotd0g PhotosFileProvider（微信 Data 容器）──")
                 lines.append("  \(handle >= 0 ? "成功" : "失败") · \(hotd0gMethod as String? ?? "无诊断信息")")

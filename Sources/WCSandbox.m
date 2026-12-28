@@ -186,25 +186,31 @@ static BOOL WCHotd0gPathCanWriteDirectory(NSString *path, NSString *root, NSStri
     return YES;
 }
 
-int64_t WCGrantHotd0gAccess(NSString *path, BOOL requireWrite, NSString **method) {
+int64_t WCGrantHotd0gAccess(NSString *path, NSString *_Nullable wechatContainer, BOOL requireWrite, NSString **method) {
     NSString *canonical = [path stringByStandardizingPath];
     if ([canonical hasPrefix:@"/var/"]) canonical = [@"/private" stringByAppendingString:canonical];
-    NSString *wechatContainer = WCWeChatDataContainer(NULL);
+    NSString *rawWechatContainer = wechatContainer;
     if ([wechatContainer hasPrefix:@"/var/"]) wechatContainer = [@"/private" stringByAppendingString:wechatContainer];
     wechatContainer = [wechatContainer stringByStandardizingPath];
 
     NSString *prefix = @"/private/var/mobile/Containers/Data/Application/";
     NSString *supportedParent = [prefix substringToIndex:prefix.length - 1];
+    NSString *wechatParent = wechatContainer.stringByDeletingLastPathComponent;
     NSString *wechatUUID = wechatContainer.lastPathComponent;
-    BOOL validWeChatRoot = [wechatContainer.stringByDeletingLastPathComponent isEqualToString:supportedParent] &&
-        [[NSUUID alloc] initWithUUIDString:wechatUUID ?: @""] != nil;
+    BOOL validUUID = [[NSUUID alloc] initWithUUIDString:wechatUUID ?: @""] != nil;
+    BOOL validWeChatRoot = wechatContainer.length > 0 && [wechatParent isEqualToString:supportedParent] && validUUID;
     if (!validWeChatRoot) {
-        if (method) *method = @"hotd0g 拒绝：无法确认受支持路径下的当前微信 Data UUID 根目录";
+        if (method) *method = [NSString stringWithFormat:
+            @"hotd0g 拒绝：微信 Data UUID 根目录校验失败；传入=%@，规范化=%@，父目录=%@，预期父目录=%@，UUID=%@，UUID合法=%@",
+            rawWechatContainer ?: @"(nil)", wechatContainer ?: @"(nil)", wechatParent ?: @"(nil)",
+            supportedParent, wechatUUID ?: @"(nil)", validUUID ? @"YES" : @"NO"];
         return -1;
     }
     NSString *wechatSubtree = [wechatContainer stringByAppendingString:@"/"];
     if (![canonical isEqualToString:wechatContainer] && ![canonical hasPrefix:wechatSubtree]) {
-        if (method) *method = @"hotd0g 拒绝：目标不在当前微信 Data UUID 容器内";
+        if (method) *method = [NSString stringWithFormat:
+            @"hotd0g 拒绝：目标不在当前微信 Data UUID 容器内；目标=%@，根目录=%@",
+            canonical, wechatContainer];
         return -1;
     }
 
@@ -291,7 +297,7 @@ static NSString *WCDescribe(int64_t code) {
     }
 }
 
-int64_t WCGrantAccess(NSString *path, BOOL requireWrite, NSString **method) {
+int64_t WCGrantAccess(NSString *path, NSString *_Nullable wechatContainer, BOOL requireWrite, NSString **method) {
     struct stat st;
     if (lstat(path.fileSystemRepresentation, &st) != 0 && errno == ENOENT) {
         if (method) *method = WCDescribe(-255);
@@ -332,8 +338,15 @@ int64_t WCGrantAccess(NSString *path, BOOL requireWrite, NSString **method) {
         }
     }
 
+    NSString *hotd0gRoot = wechatContainer;
+    NSString *rootLookupDiagnostic = nil;
+    if (!hotd0gRoot.length) hotd0gRoot = WCWeChatDataContainer(&rootLookupDiagnostic);
     NSString *hotd0gMethod = nil;
-    int64_t hotd0g = WCGrantHotd0gAccess(path, requireWrite, &hotd0gMethod);
+    int64_t hotd0g = WCGrantHotd0gAccess(path, hotd0gRoot, requireWrite, &hotd0gMethod);
+    if (rootLookupDiagnostic.length) {
+        hotd0gMethod = [NSString stringWithFormat:@"%@\n微信 Data 根目录定位诊断：\n%@",
+                        hotd0gMethod ?: @"hotd0g 未执行", rootLookupDiagnostic];
+    }
     if (hotd0g >= 0) {
         if (method) {
             [attempts addObject:[NSString stringWithFormat:@"hotd0g: %@", hotd0gMethod ?: @"PhotosFileProvider"]];
@@ -832,7 +845,7 @@ NSArray<NSString *> *WCExptDirectories(NSString **diagnostic) {
     // 对容器根申请扩展：实测 std flags 可以签发，扩展覆盖整棵子树，
     // 所以不需要再猜 mmexpt 到底在 WechatPrivate 还是 Caches、几层嵌套。
     NSString *method = nil;
-    int64_t token = WCGrantAccess(container, NO, &method);
+    int64_t token = WCGrantAccess(container, container, NO, &method);
     [log appendFormat:@"授权容器根 %@\n  → %@\n", container, method ?: @"(nil)"];
     if (token < 0) {
         if (diagnostic) *diagnostic = log;
