@@ -102,6 +102,16 @@ static NSLock *WCHotd0gOperationLock(void) {
     return lock;
 }
 
+// Foundation standardizes /private/var/... to /var/... on iOS. Restore the
+// /private spelling after standardization so every hotd0g boundary check uses
+// one representation, while leaving unrelated /various paths untouched.
+static NSString *WCCanonicalHotd0gPath(NSString *path) {
+    NSString *normalized = [path stringByStandardizingPath];
+    if ([normalized isEqualToString:@"/var"]) return @"/private/var";
+    if ([normalized hasPrefix:@"/var/"]) return [@"/private" stringByAppendingString:normalized];
+    return normalized;
+}
+
 static BOOL WCHotd0gFDPathIsWithinRoot(int fd, NSString *root, NSString **diagnostic) {
     if (fd < 0 || root.length == 0) return NO;
     char pathBuffer[PATH_MAX] = {0};
@@ -110,10 +120,8 @@ static BOOL WCHotd0gFDPathIsWithinRoot(int fd, NSString *root, NSString **diagno
         if (diagnostic) *diagnostic = [NSString stringWithFormat:@"无法解析已打开目录的物理路径（errno=%d）", error];
         return NO;
     }
-    NSString *openedPath = [[NSString stringWithUTF8String:pathBuffer] stringByStandardizingPath];
-    NSString *normalizedRoot = [root stringByStandardizingPath];
-    if ([openedPath hasPrefix:@"/var/"]) openedPath = [@"/private" stringByAppendingString:openedPath];
-    if ([normalizedRoot hasPrefix:@"/var/"]) normalizedRoot = [@"/private" stringByAppendingString:normalizedRoot];
+    NSString *openedPath = WCCanonicalHotd0gPath([NSString stringWithUTF8String:pathBuffer]);
+    NSString *normalizedRoot = WCCanonicalHotd0gPath(root);
     BOOL withinRoot = openedPath.length && normalizedRoot.length &&
         ([openedPath isEqualToString:normalizedRoot] ||
          [openedPath hasPrefix:[normalizedRoot stringByAppendingString:@"/"]]);
@@ -187,14 +195,11 @@ static BOOL WCHotd0gPathCanWriteDirectory(NSString *path, NSString *root, NSStri
 }
 
 int64_t WCGrantHotd0gAccess(NSString *path, NSString *_Nullable wechatContainer, BOOL requireWrite, NSString **method) {
-    NSString *canonical = [path stringByStandardizingPath];
-    if ([canonical hasPrefix:@"/var/"]) canonical = [@"/private" stringByAppendingString:canonical];
+    NSString *canonical = WCCanonicalHotd0gPath(path);
     NSString *rawWechatContainer = wechatContainer;
-    if ([wechatContainer hasPrefix:@"/var/"]) wechatContainer = [@"/private" stringByAppendingString:wechatContainer];
-    wechatContainer = [wechatContainer stringByStandardizingPath];
+    wechatContainer = WCCanonicalHotd0gPath(wechatContainer);
 
-    NSString *prefix = @"/private/var/mobile/Containers/Data/Application/";
-    NSString *supportedParent = [prefix substringToIndex:prefix.length - 1];
+    NSString *supportedParent = WCCanonicalHotd0gPath(@"/private/var/mobile/Containers/Data/Application");
     NSString *wechatParent = wechatContainer.stringByDeletingLastPathComponent;
     NSString *wechatUUID = wechatContainer.lastPathComponent;
     BOOL validUUID = [[NSUUID alloc] initWithUUIDString:wechatUUID ?: @""] != nil;
